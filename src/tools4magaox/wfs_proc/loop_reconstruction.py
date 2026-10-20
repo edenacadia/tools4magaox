@@ -20,10 +20,20 @@ from pathlib import Path
 
 import numpy as np
 from astropy.io import fits
+from tqdm import tqdm
 
 from tools4magaox.constants import WFS_WAVELENGTH
 
 log = logging.getLogger(__name__)
+
+# High-level stages shown as "step i/N" on the main progress bar.
+_PIPELINE_STEPS = (
+    "load reconstructor",
+    "resolve dark",
+    "process WFS files",
+    "integrate windows",
+    "write outputs",
+)
 
 # stream_YYYYmmddHHMMSS + fractional digits + literal trailing 000 before .xrif
 _XRIF_TS_RE = re.compile(
@@ -128,9 +138,11 @@ def _list_xrif_names_flat(data_dir: Path, stream_name: str) -> list[str]:
     prefix = f"{stream_name}_"
     names = []
     with os.scandir(data_dir) as it:
-        for e in it:
-            if e.is_file() and e.name.startswith(prefix) and e.name.endswith(".xrif"):
-                names.append(e.name)
+        with tqdm(desc="Scan xrif index", unit="file", leave=False) as pbar:
+            for e in it:
+                if e.is_file() and e.name.startswith(prefix) and e.name.endswith(".xrif"):
+                    names.append(e.name)
+                    pbar.update(1)
     names.sort()
     return names
 
@@ -147,7 +159,8 @@ def _list_xrif_names_dated(data_dir: Path, stream_name: str, t_start, t_end) -> 
     days.add(prev)
     prefix = f"{stream_name}_"
     names = []
-    for day in sorted(days):
+    day_list = sorted(days)
+    for day in tqdm(day_list, desc="Scan dated xrif dirs", unit="day", leave=False):
         folder = data_dir / day
         if not folder.is_dir():
             continue
@@ -291,13 +304,11 @@ def _window_mask(times: np.ndarray, t_start, t_end) -> np.ndarray:
     return (times >= t0) & (times < t1)
 
 
-def iter_wfs_frames(params):
+def list_selected_xrif_files(params) -> list[str]:
     """
-    Yield ``(data, times, path)`` for each xrif file intersecting the window.
-
-    Frames outside ``[t_start, t_end)`` are dropped per file.
+    Return relative xrif paths that intersect the configured time window
+    (includes the file immediately before ``t_start``).
     """
-    data_dir = Path(os.path.expanduser(params["wfs_data_path"]))
     t_start, t_end = resolve_time_window(params)
     names = load_or_build_xrif_index(params)
     selected = select_xrif_files(names, t_start, t_end)
@@ -306,6 +317,20 @@ def iter_wfs_frames(params):
             f"No xrif files found for window [{t_start.isoformat()}, {t_end.isoformat()})"
         )
     log.info("Selected %d xrif files for window", len(selected))
+    return selected
+
+
+def iter_wfs_frames(params, selected=None):
+    """
+    Yield ``(data, times, path)`` for each xrif file intersecting the window.
+
+    Frames outside ``[t_start, t_end)`` are dropped per file.
+    Pass ``selected`` from :func:`list_selected_xrif_files` to avoid re-scanning.
+    """
+    data_dir = Path(os.path.expanduser(params["wfs_data_path"]))
+    t_start, t_end = resolve_time_window(params)
+    if selected is None:
+        selected = list_selected_xrif_files(params)
     for rel in selected:
         path = data_dir / rel
         data, times = read_xrif_file(path)
@@ -326,7 +351,16 @@ def load_wfs_frames(params) -> tuple[np.ndarray, np.ndarray]:
     """
     chunks = []
     tchunks = []
-    for data, times, path in iter_wfs_frames(params):
+    data_dir = Path(os.path.expanduser(params["wfs_data_path"]))
+    t_start, t_end = resolve_time_window(params)
+    selected = list_selected_xrif_files(params)
+    for rel in tqdm(selected, desc="Load WFS frames", unit="file"):
+        path = data_dir / rel
+        data, times = read_xrif_file(path)
+        keep = _window_mask(times, t_start, t_end)
+        if not np.any(keep):
+            continue
+        data, times = data[keep], times[keep]
         log.info("  %s -> %d frames", os.path.basename(path), data.shape[0])
         chunks.append(data)
         tchunks.append(times)
@@ -370,23 +404,27 @@ def find_closest_wfs_dark(
     target_dt = parse_utc(target)
     catalog = []
     with os.scandir(dark_dir) as it:
-        for e in it:
-            if not e.name.startswith("camwfs-dark") or ".fits" not in e.name:
-                continue
-            if name_filter and name_filter not in e.name:
-                continue
-            try:
-                dt = parse_dark_timestamp(e.name)
-            except ValueError:
-                continue
-            catalog.append((abs((dt - target_dt).total_seconds()), dt, Path(e.path)))
+        with tqdm(desc="Scan WFS darks", unit="file", leave=False) as pbar:
+            for e in it:
+                pbar.update(1)
+                if not e.name.startswith("camwfs-dark") or ".fits" not in e.name:
+                    continue
+                if name_filter and name_filter not in e.name:
+                    continue
+                try:
+                    dt = parse_dark_timestamp(e.name)
+                except ValueError:
+                    continue
+                catalog.append((abs((dt - target_dt).total_seconds()), dt, Path(e.path)))
     if not catalog:
         raise FileNotFoundError(
             f"No matching camwfs darks in {dark_dir}"
             + (f" with filter {name_filter!r}" if name_filter else "")
         )
     catalog.sort(key=lambda x: x[0])
-    for delta, dt, path in catalog:
+    for delta, dt, path in tqdm(
+        catalog, desc="Match dark shape", unit="dark", leave=False
+    ):
         with fits.open(path, memmap=False) as hdul:
             shape = np.asarray(hdul[0].data).shape
         if expected_shape is not None and tuple(shape) != tuple(expected_shape):
@@ -436,26 +474,61 @@ def _fits_float32(path) -> np.ndarray:
     return np.asarray(fits.getdata(path), dtype=np.float32)
 
 
+# Modern cacao calib archives (cacao-calib-apply) vs legacy MagAO-X aol1_* names.
+# Live tweeter-vispyr loads CMmodesWFS / CMmodesDM into aol1_CMmodesWFS / aol1_CMmodesDM
+# and runs wfs2cmodeval with MODENORM on those streams.
+_CALIB_NAME_CANDIDATES = {
+    "wfs_mask_path": ("wfsmask.fits", "aol1_wfsmask.fits"),
+    "wfs_ref_path": ("wfsref.fits", "aol1_wfsref.fits"),
+    "modes_wfs_path": (
+        "CMmodesWFS.fits",
+        "CMmodesWFS/CMmodesWFS.fits",
+        "aol1_CMmodesWFS.fits",
+        "aol1_modesWFS.fits",
+    ),
+    "dm_mask_path": ("dmmask.fits", "aol1_dmmask.fits"),
+}
+_DM_MODES_CANDIDATES = (
+    "CMmodesDM.fits",
+    "CMmodesDM/CMmodesDM.fits",
+    "aol1_CMmodesDM.fits",
+    "aol1_DMmodes.fits",
+    "aol1_DMmodes_WFSdiag.fits",
+)
+
+
 def resolve_calib_paths(params) -> dict:
-    """Resolve mask / ref / modesWFS / DMmodes / dmmask paths from config."""
+    """
+    Resolve mask / ref / modesWFS / DMmodes / dmmask paths from config.
+
+    ``cacao_calib_dir`` may be either the leaf calib archive directory, or a
+    parent directory with ``aocalib_set`` naming the subdirectory. Filenames
+    follow modern cacao archives (``CMmodesWFS``, ``wfsref``, …) with fallback
+    to legacy ``aol1_*`` names.
+    """
     calib_dir = params.get("cacao_calib_dir")
-    aocalib_set = params.get("aocalib_set", "tweeter001")
+    aocalib_set = params.get("aocalib_set")
     base = None
     if calib_dir:
-        base = Path(os.path.expanduser(calib_dir)) / aocalib_set
+        base = Path(os.path.expanduser(calib_dir))
+        if aocalib_set:
+            base = base / str(aocalib_set)
 
-    def _one(key, default_name):
+    def _one(key, candidates):
         if params.get(key):
             return Path(os.path.expanduser(str(params[key])))
         if base is None:
             raise ValueError(f"missing {key} and cacao_calib_dir")
-        return base / default_name
+        for name in candidates:
+            cand = base / name
+            if cand.is_file():
+                return cand
+        raise FileNotFoundError(
+            f"{key}: none of {list(candidates)} found under {base}"
+        )
 
     paths = {
-        "wfs_mask_path": _one("wfs_mask_path", "aol1_wfsmask.fits"),
-        "wfs_ref_path": _one("wfs_ref_path", "aol1_wfsref.fits"),
-        "modes_wfs_path": _one("modes_wfs_path", "aol1_modesWFS.fits"),
-        "dm_mask_path": _one("dm_mask_path", "aol1_dmmask.fits"),
+        key: _one(key, names) for key, names in _CALIB_NAME_CANDIDATES.items()
     }
     if params.get("dm_modes_path"):
         paths["dm_modes_path"] = Path(os.path.expanduser(str(params["dm_modes_path"])))
@@ -464,29 +537,28 @@ def resolve_calib_paths(params) -> dict:
             raise ValueError("missing dm_modes_path and cacao_calib_dir")
         modes_wfs = _fits_float32(paths["modes_wfs_path"])
         nmodes = int(modes_wfs.shape[0])
-        candidates = [
-            base / "aol1_DMmodes.fits",
-            base / "aol1_DMmodes_WFSdiag.fits",
-        ]
         chosen = None
-        for cand in candidates:
+        for name in _DM_MODES_CANDIDATES:
+            cand = base / name
             if not cand.is_file():
                 continue
             with fits.open(cand, memmap=True) as hdul:
-                n = int(hdul[0].header.get("NAXIS3", hdul[0].data.shape[0]))
+                data = hdul[0].data
+                n = int(hdul[0].header.get("NAXIS3", data.shape[0]))
             if n == nmodes:
                 chosen = cand
                 break
         if chosen is None:
             raise ValueError(
-                f"No DMmodes file with nmodes={nmodes} under {base}; "
+                f"No DMmodes/CMmodesDM file with nmodes={nmodes} under {base}; "
                 "set dm_modes_path explicitly"
             )
-        if chosen.name != "aol1_DMmodes.fits":
+        if chosen.name not in ("CMmodesDM.fits", "aol1_DMmodes.fits", "aol1_CMmodesDM.fits"):
             log.warning(
-                "aol1_DMmodes mode count != modesWFS (%d); using %s",
+                "preferred DM modes file missing or mode-count mismatch "
+                "(modesWFS nmodes=%d); using %s",
                 nmodes,
-                chosen.name,
+                chosen,
             )
         paths["dm_modes_path"] = chosen
     for k, p in paths.items():
@@ -889,6 +961,21 @@ def run_loop_reconstruction_from_config(params, config_source_path=None):
             shutil.copy2(src, dst)
             log.info("Saved config snapshot: %s", dst)
 
+    n_steps = len(_PIPELINE_STEPS)
+    step_bar = tqdm(
+        total=n_steps,
+        desc="loop recon",
+        unit="step",
+        bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}] {postfix}",
+    )
+
+    def _set_step(i: int):
+        """Mark pipeline step ``i`` (1-based) as the active stage."""
+        name = _PIPELINE_STEPS[i - 1]
+        step_bar.set_postfix_str(f"step {i}/{n_steps}: {name}")
+        log.info("Step %d/%d: %s", i, n_steps, name)
+
+    _set_step(1)
     recon = load_reconstructor(params)
     log.info(
         "Reconstructor: method=%s nmodes=%d dm_shape=%s scale=%.4g",
@@ -897,13 +984,17 @@ def run_loop_reconstruction_from_config(params, config_source_path=None):
         recon["dm_shape"],
         recon["scale"],
     )
+    step_bar.update(1)
 
+    _set_step(2)
     t_start, t_end = resolve_time_window(params)
     dark, dark_path = resolve_dark(params, t_start)
     if dark.shape != recon["wfs_mask"].shape:
+        step_bar.close()
         raise ValueError(
             f"dark shape {dark.shape} incompatible with mask {recon['wfs_mask'].shape}"
         )
+    step_bar.update(1)
 
     save_delta = bool(params.get("save_delta_cube", False))
     save_coeffs = bool(params.get("save_modal_coeffs", True))
@@ -918,7 +1009,24 @@ def run_loop_reconstruction_from_config(params, config_source_path=None):
     all_deltas = []
     n_total = 0
 
-    for data, times, path in iter_wfs_frames(params):
+    _set_step(3)
+    data_dir = Path(os.path.expanduser(params["wfs_data_path"]))
+    selected = list_selected_xrif_files(params)
+    file_bar = tqdm(
+        selected,
+        desc=f"step 3/{n_steps}: process WFS",
+        unit="file",
+        leave=True,
+        bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}] {postfix}",
+    )
+    for rel in file_bar:
+        path = data_dir / rel
+        data, times = read_xrif_file(path)
+        keep = _window_mask(times, t_start, t_end)
+        if not np.any(keep):
+            file_bar.set_postfix_str(f"skip {os.path.basename(path)}")
+            continue
+        data, times = data[keep], times[keep]
         residual = preprocess_wfs_frames(
             data, dark, recon["wfs_mask"], recon["wfs_ref_norm"]
         )
@@ -931,19 +1039,28 @@ def run_loop_reconstruction_from_config(params, config_source_path=None):
             all_coeffs.append(coeffs)
         if save_delta:
             all_deltas.append(delta)
+        file_bar.set_postfix_str(
+            f"{os.path.basename(path)} | frames={n_total}"
+        )
         log.info(
             "Processed %s: %d frames (running total %d)",
             os.path.basename(path),
             data.shape[0],
             n_total,
         )
+    file_bar.close()
+    step_bar.update(1)
 
     if n_total == 0:
+        step_bar.close()
         raise RuntimeError("No frames processed")
 
+    _set_step(4)
     full_wf, win_times, n_per = acc.finish()
     frame_times = np.concatenate(all_times)
+    step_bar.update(1)
 
+    _set_step(5)
     hdr = {
         "DARK": os.path.basename(dark_path),
         "DARKPATH": dark_path[-68:] if len(dark_path) > 68 else dark_path,
@@ -977,7 +1094,9 @@ def run_loop_reconstruction_from_config(params, config_source_path=None):
     times_path = os.path.join(output_dir, "times.txt")
     with open(times_path, "w", encoding="utf-8") as fh:
         fh.write("# frame_index iso_time\n")
-        for i, t in enumerate(frame_times):
+        for i, t in enumerate(
+            tqdm(frame_times, desc="Write frame times", unit="frame", leave=False)
+        ):
             fh.write(f"{i} {_dt64_to_iso(t)}\n")
         fh.write("# window_index iso_time n_frames\n")
         for i, (t, n) in enumerate(zip(win_times, n_per)):
@@ -996,6 +1115,10 @@ def run_loop_reconstruction_from_config(params, config_source_path=None):
             rms = float(np.sqrt(np.mean(masked**2)))
             fh.write(f"full_wf_rms_nm = {rms:.6g}\n")
             log.info("Full-WF RMS (masked) = %.4g nm", rms)
+
+    step_bar.set_postfix_str(f"step {n_steps}/{n_steps}: done")
+    step_bar.update(1)
+    step_bar.close()
 
     return {
         "full_wf_nm": full_wf,

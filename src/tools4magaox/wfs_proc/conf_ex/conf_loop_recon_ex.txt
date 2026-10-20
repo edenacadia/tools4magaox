@@ -18,14 +18,20 @@ wfs_dark_dir = "/srv/nas/magaox_rawdata/rtc/calib/camwfs-dark/"
 # Optional substring filter on dark filenames (binning / fps / gain)
 dark_name_filter = "bin2_"
 
-cacao_calib_dir = "/srv/nas/magaox_rawdata/rtc/cacao_pre20230823/tweeter/tweeter001/AOcalibs"
-aocalib_set = "tweeter001"
-# Optional per-file overrides:
-# modes_wfs_path = ".../aol1_modesWFS.fits"
-# dm_modes_path = ".../aol1_DMmodes_WFSdiag.fits"
-# wfs_mask_path = ".../aol1_wfsmask.fits"
-# wfs_ref_path = ".../aol1_wfsref.fits"
-# dm_mask_path = ".../aol1_dmmask.fits"
+# Modern cacao calib archive (leaf directory). Loader maps:
+#   wfsmask.fits, wfsref.fits, dmmask.fits,
+#   CMmodesWFS.fits -> modesWFS (MODENORM projection),
+#   CMmodesDM.fits  -> DMmodes (expand)
+# Legacy aol1_* names are still accepted if present instead.
+cacao_calib_dir = "/srv/nas/magaox_rawdata/rtc/cacao/tweeter-vispyr/tweeter-vispyr-calibs/lco_1564modes_20220418_224654"
+# aocalib_set is optional when cacao_calib_dir already points at the leaf archive.
+# aocalib_set = "lco_1564modes_20220418_224654"
+# Optional per-file overrides (e.g. a dated wfsref):
+# wfs_ref_path = ".../wfsref_flatpyr_EMG50_20241103.fits"
+# modes_wfs_path = ".../CMmodesWFS.fits"
+# dm_modes_path = ".../CMmodesDM.fits"
+# wfs_mask_path = ".../wfsmask.fits"
+# dm_mask_path = ".../dmmask.fits"
 
 recon_method = "modenorm"   # or "pinv"
 dm_units_to_nm = 1000.0     # DM surface units are microns
