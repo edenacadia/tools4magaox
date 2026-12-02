@@ -1,0 +1,72 @@
+# Example pyKLIP ADI config — run after process.py on the same data_dir / cameras
+# python src/tools4magaox/proc/KLIP.py src/tools4magaox/proc/conf_ex/conf_klip_ex.txt
+# Steps 1–2 (PSF, ADI cube) use the same keys as conf_adi_ex.txt
+
+redu_path = "/Volumes/magaox_bpic/redu/"
+data_dir = "2025-12-02_062543_beta_pic_coron_lg"
+cameras = ["camsci1"]
+
+# frame selection (default: only process-filtered frames)
+require_used_in_reduction = True
+
+# Step 1 — PSF from the unsat average_image.fits (FWHM for the SNR maps)
+# psf_unsats_dir = "2025-12-02_065035_beta_pic_coron_lg_unsats"  # default: unsats_dir in process_config.txt
+psf_crop_size = 30
+psf_norm_size = 19
+
+# Step 2 — ADI cube assembly
+crop_radius_outer = 120   # also the pyKLIP OWA unless klip_owa is set
+crop_radius_inner = 30    # also the pyKLIP IWA unless klip_iwa is set
+fast_test = False
+fast_test_stride = 20
+coadd_mode = "none" # "frames" "time"
+frame_coadd_n = 10
+time_coadd_sec = 1.0
+parang_offset_deg = 90.0
+parang_sign = 1.0
+expected_source_r_px = 87
+
+# Step 3 — pyKLIP ADI (https://pyklip.readthedocs.io/en/latest/klip_gpi.html)
+# ADI PSF-subtraction method (pyKLIP algo): "klip" | "nmf" | "nmf_jax" | "empca" | "none"
+adi_method = "klip"
+# Geometry: image split into annuli, each annulus into subsections (KL modes per sector)
+klip_annuli = 9                   # int, or list of (r_in, r_out) px tuples
+klip_subsections = 4
+klip_annuli_spacing = "constant"  # "constant" | "log" | "linear"
+# Aggressiveness: point sources → movement (px); disks → minrot (deg), annuli = subsections = 1
+klip_movement = 1.0
+klip_minrot = 0.0
+klip_numbasis = [1, 20, 50, 100]
+# klip_maxnumbasis = None
+klip_corr_smooth = 1
+klip_highpass = False             # True, or FWHM of high-pass box in px
+klip_time_collapse = "mean"       # "mean" | "median" | "weighted-mean" | "weighted-median"
+# klip_iwa = None
+# klip_owa = None
+nproc = None
+
+# Step 4 — SNR map per KL mode (fwhm None → FWHM from normalize_psf)
+klip_snrmap = True
+fwhm = None
+
+# Step 5 — throughput-corrected 5σ contrast curve (pyKLIP fake-planet injection)
+run_klip_contrast = False
+pxscale = 0.006                     # arcsec/px; optional, adds an arcsec column
+starphot = None                     # None → PSF flux × science/PSF EXPTIME and EMGAIN ratios
+# starphot_psf_exptime = None
+# starphot_psf_emgain = None
+# klip_contrast_seps = None         # fake separations in px; None → IWA+2 FWHM to OWA-1 FWHM
+klip_contrast_sep_step_fwhm = 3.0
+klip_contrast_nbranch = 3           # each branch is one extra full KLIP run
+klip_contrast_theta_step = 75.0     # deg between successive separations in a branch
+klip_contrast_inject_factor = 10.0  # fake contrast = factor × raw 5σ contrast
+# klip_contrast_inject_contrast = None  # fixed fake contrast instead of the factor
+
+plot = True
+plot_psf = True
+plot_klip = True
+plot_klip_contrast = True
+plot_snrmap = True
+plot_parang = True
+force_rerun = False
+chunk_size = 100

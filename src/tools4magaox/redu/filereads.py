@@ -228,6 +228,8 @@ def init_file_table_output(full_table):
     out["center_stack_id"] = np.full(n, -1, dtype=int)
     out["max_point_radius"] = np.full(n, np.nan, dtype=float)
     out["speckle_intensity"] = np.full(n, np.nan, dtype=float)
+    out["sparkle_strehl"] = np.full(n, np.nan, dtype=float)
+    out["halo_contrast"] = np.full(n, np.nan, dtype=float)
     out["rms_deviation"] = np.full(n, np.nan, dtype=float)
     out["used_in_reduction"] = np.zeros(n, dtype=int)
     return out
@@ -243,6 +245,8 @@ PROCESS_FILE_TABLE_OUTPUT_COLUMNS = (
     "center_stack_id",
     "max_point_radius",
     "speckle_intensity",
+    "sparkle_strehl",
+    "halo_contrast",
     "rms_deviation",
     "used_in_reduction",
 )
@@ -254,6 +258,8 @@ _PROCESS_FILTER_COLUMNS = {
     "recenter_shift_y": ("float", np.nan),
     "max_point_radius": ("float", np.nan),
     "speckle_intensity": ("float", np.nan),
+    "sparkle_strehl": ("float", np.nan),
+    "halo_contrast": ("float", np.nan),
     "rms_deviation": ("float", np.nan),
     "used_in_reduction": ("int", 0),
 }

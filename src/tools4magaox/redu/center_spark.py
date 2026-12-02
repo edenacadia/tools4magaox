@@ -140,12 +140,16 @@ def radial_profile_subtract(image, center=None, bin_width=1.0, stat="median"):
 
 
 # want to convolve the data cube with the masked sparkles... 
-def register_files_fft(science_cube, ref_image, mask, grid, rps_center=None, rps_stat="median"):
+def register_files_fft(
+    science_cube, ref_image, mask, grid, subtract_rps=True, rps_center=None, rps_stat="median"
+):
     '''
     Science_cube is a 3D array of shape (N, H, W)
     Ref_image is a 2D array, already radial-profile subtracted and masked
     Mask is a Field object or 2D array on ``grid``
     Grid is a Grid object
+    subtract_rps radial-profile subtracts each science frame before masking;
+    only meaningful once the star position in the frames is known
     rps_center is the (y, x) star pixel in the science frames used for the
     radial profile subtraction; defaults to the frame center
     '''
@@ -169,7 +173,11 @@ def register_files_fft(science_cube, ref_image, mask, grid, rps_center=None, rps
     # as a higher-order tensor (N, H) layers, not N scalar frames.
     rps_flat = np.stack(
         [
-            radial_profile_subtract(frame, center=rps_center, stat=rps_stat).ravel() * mask_arr
+            (
+                radial_profile_subtract(frame, center=rps_center, stat=rps_stat)
+                if subtract_rps
+                else np.asarray(frame, dtype=float)
+            ).ravel() * mask_arr
             for frame in science_cube
         ],
         axis=0,

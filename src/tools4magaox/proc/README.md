@@ -150,6 +150,85 @@ Written to `{redu_path}{data_dir}/{camera}/adi/` (override folder name with `adi
 - [`utils.py`](utils.py) — frame selection, centered-cube loading, center crop, matplotlib plots
 - Example config: [`conf_ex/conf_adi_ex.txt`](conf_ex/conf_adi_ex.txt)
 
+## pyKLIP ADI
+
+[`KLIP.py`](KLIP.py) is an alternative to `ADI.py` that runs the PSF subtraction with [pyKLIP](https://pyklip.readthedocs.io/) following the [basic KLIP tutorial](https://pyklip.readthedocs.io/en/latest/klip_gpi.html). Steps 1–2 (PSF, ADI cube) are the `ADI.py` steps and take the same config keys; the cube is wrapped in a pyKLIP `GenericData` dataset and passed to `klip_dataset(mode="ADI")`.
+
+```
+PYTHONPATH=src python src/tools4magaox/proc/KLIP.py src/tools4magaox/proc/conf_ex/conf_klip_ex.txt
+```
+
+### Pipeline steps
+
+1. **PSF** — same as `ADI.py` step 1 (FWHM is used for the SNR maps).
+2. **ADI cube** — same as `ADI.py` step 2.
+3. **pyKLIP ADI** — `klip_dataset` with the configured `adi_method`, geometry, and aggressiveness. Reuses the KL-mode cube when the KLIP parameters (saved in `klip_params.txt`) and cube shape are unchanged, unless `force_rerun = True`.
+4. **SNR maps** — VIP `snrmap()` for each KL-mode frame.
+5. **Contrast curve** (optional, `run_klip_contrast = True`) — throughput-corrected 5σ contrast per KL mode, following the [pyKLIP contrast curve tutorial](https://pyklip.readthedocs.io/en/latest/contrast_curves.html):
+   - raw contrast: `pyklip.klip.meas_contrast` (Student-t corrected 5σ) on each KL-mode frame divided by the stellar peak, `starphot * max(normalized PSF)`
+   - throughput: the normalized PSF, scaled to the injection contrast, is injected with `pyklip.fakes.inject_planet` at each separation and re-reduced with the same KLIP parameters (one full KLIP run per branch). Recovered `retrieve_planet_flux` peaks are compared with the same fit on the PSF alone
+   - contrast = raw contrast / throughput, with throughput interpolated in separation (edge values held outside the injected range)
+
+   `starphot` is derived as in `metrics.py` when unset. Reuses its CSV when the KLIP, `starphot`, and contrast parameters are unchanged, unless `force_rerun = True`.
+
+### conf variables
+
+Inherits the required, frame-selection, step 1, step 2, `fwhm`, `nproc`, and general keys of `ADI.py`, plus:
+
+- `adi_method` — ADI PSF-subtraction method, passed to pyKLIP as `algo`: `"klip"` (default), `"nmf"`, `"nmf_jax"`, `"empca"`, or `"none"` (no subtraction, derotate + combine only). `"empca"` requires `klip_movement = 0` and `klip_minrot = 0`
+- `klip_annuli` — number of annuli (default `9`), or a list of `(r_in, r_out)` pixel tuples
+- `klip_subsections` — sectors per annulus (default `4`)
+- `klip_annuli_spacing` — `"constant"` (default), `"log"` (narrower annuli close in), or `"linear"`
+- `klip_movement` — minimum source movement (px) for a frame to be a reference (default `1.0`; lower = more aggressive)
+- `klip_minrot` — minimum PA rotation (deg) for a frame to be a reference (default `0.0`; preferred over `klip_movement` for disks)
+- `klip_numbasis` — list of KL-mode cutoffs (default `[1, 20, 50, 100]`)
+- `klip_maxnumbasis` — max KL basis / correlated PSFs (default `max(klip_numbasis)`)
+- `klip_corr_smooth` — Gaussian sigma (px) when picking correlated references (default `1`; `0` = none)
+- `klip_highpass` — `False` (default), `True`, or high-pass box FWHM in px
+- `klip_time_collapse` — `"mean"` (default), `"median"`, `"weighted-mean"`, `"weighted-median"`
+- `klip_iwa`, `klip_owa` — inner/outer working angle in px (default `crop_radius_inner` or `mask_center_px`, and `crop_radius_outer`)
+- `klip_snrmap` — compute SNR maps (default `True`)
+- `klip_output_dir` — output subdirectory (default `"klip"`); `klip_fileprefix` — pyKLIP file prefix (default `"klip"`)
+- `plot_klip` — KL-mode frame PNGs (default `plot`)
+
+Step 5 (contrast curve, optional):
+
+- `run_klip_contrast` — run step 5 (default `False`)
+- `pxscale` — arcsec/px; optional, adds `separation_arcsec` and arcsec plot axes
+- `starphot`, `starphot_psf_exptime`, `starphot_psf_emgain` — star flux in the coronagraphic frames, same meaning as in `metrics.py`
+- `klip_contrast_seps` — fake-planet separations in px (default: every `klip_contrast_sep_step_fwhm` FWHM from IWA + 2 FWHM to OWA − 1 FWHM)
+- `klip_contrast_sep_step_fwhm` — spacing of the default separations in FWHM (default `3.0`)
+- `klip_contrast_nbranch` — number of injection branches at different angles (default `3`); each is one extra full KLIP run
+- `klip_contrast_theta_step` — angle (deg) between successive separations within a branch so neighbors don't overlap (default `75.0`)
+- `klip_contrast_inject_factor` — fake-planet contrast as a multiple of the worst raw 5σ contrast across KL modes at that separation (default `10.0`). Fainter fakes give noisy throughputs; much brighter ones get absorbed into the KL modes and bias throughput low
+- `klip_contrast_inject_contrast` — fixed fake-planet contrast instead of `klip_contrast_inject_factor`
+- `plot_klip_contrast` — contrast and throughput PNGs (default `plot`)
+
+Fakes are injected without masking real companions, so a separation that lands on one will show inflated throughput there.
+
+For disks the tutorial suggests `klip_annuli = 1`, `klip_subsections = 1`, a few KL modes, and `klip_minrot` instead of `klip_movement`.
+
+### pipeline outputs
+
+Written to `{redu_path}{data_dir}/{camera}/klip/` alongside the step 1–2 products listed for `ADI.py` (`psf_*`, `adi_cube.fits`, `adi_parang.fits`, ...):
+
+| File | Description |
+|---|---|
+| `klip_config.txt` | copy of the config used for this run |
+| `klip.log` | run log |
+| `klip_params.txt` | pyKLIP parameters of the cached KL-mode cube |
+| `klip-KLmodes-all.fits` | pyKLIP KL-mode cube `(len(klip_numbasis), H, W)` |
+| `klip_kl{N}.fits` | derotated, combined frame for KL cutoff `N` |
+| `klip_kl{N}_snrmap.fits` | SNR map for KL cutoff `N` |
+| `klip_kl{N}.png`, `klip_kl{N}_snrmap.png` | plots |
+| `klip_contrast.csv` | per KL mode: `raw_contrast_kl{N}`, `throughput_kl{N}`, `contrast_kl{N}` vs `separation_px` (and `separation_arcsec`) (step 5) |
+| `klip_throughput.csv` | per injected fake: branch, separation, angle, contrast, and throughput per KL mode (step 5) |
+| `klip_contrast_params.txt` | parameters of the cached contrast curve (step 5) |
+| `klip_fakes_b{B}-KLmodes-all.fits` | KL-mode cube of the fake-planet reduction for branch `B` (step 5) |
+| `klip_contrast.png`, `klip_throughput.png` | contrast (corrected solid, raw dotted) and throughput plots (step 5) |
+
+Example config: [`conf_ex/conf_klip_ex.txt`](conf_ex/conf_klip_ex.txt)
+
 ## Metrics
 
 [`metrics.py`](metrics.py) runs VIP throughput, contrast curve, and SNR source-peak metrics on centered/ADI data. It prefers existing ADI products under `adi/` and rebuilds them from `centered/` via ADI step functions when missing.

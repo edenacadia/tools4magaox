@@ -71,10 +71,11 @@ def process_main(run_params):
         run_params, file_table_static, file_table_output, masked_reference_image, mask_image
     )
     # STEP 3
-    s3_save_centered_images(run_params, file_table_static, file_table_output)
-    # STEP 2b (optional second-pass centering on centered frames)
+    frames_rewritten = s3_save_centered_images(run_params, file_table_static, file_table_output)
+    # STEP 2b - second-pass centering on centered frames, with radial profile subtraction
     file_table_output = s2b_recenter(
-        run_params, file_table_static, file_table_output, masked_reference_image, mask_image
+        run_params, file_table_static, file_table_output, masked_reference_image, mask_image,
+        frames_rewritten=frames_rewritten,
     )
     # OPTIONAL STEP 3b
     s3b_save_first_centered_cube(run_params, file_table_static, file_table_output)
@@ -260,6 +261,9 @@ def s3_save_centered_images(run_params, file_table_static, file_table_output):
     Dark-subtract, apply registration shifts, and write one FITS per frame under
     ``{redu_dir}/centered/``. Skips when outputs already exist unless
     ``force_rerun`` is set.
+
+    Returns True when the centered frames were (re)written, which means any
+    previous second-pass correction is no longer applied to them.
     """
     log.info("3. Saving centered frames")
     redu_dir = run_params["redu_dir"]
@@ -269,30 +273,34 @@ def s3_save_centered_images(run_params, file_table_static, file_table_output):
     jobs = _centered_frame_jobs(file_table_static, file_table_output, run_params)
     if not jobs:
         log.warning("3. No frames with finite shifts to save")
-        return
+        return False
 
     out_dir = os.path.join(redu_dir, CENTERED_FRAMES_DIR)
     if not force_rerun and _centered_frames_complete(jobs):
         log.info("=> CENTERED FRAMES EXIST, SKIPPING")
-        return
+        return False
 
     log.info("3. Saving %s centered frames to %s", len(jobs), out_dir)
     save_centered_images_parallel(jobs, n_workers=n_workers)
     log.info("=> SAVED %s centered frames", len(jobs))
+    return True
 
 
 def s2b_recenter(
-    run_params, file_table_static, file_table_output, masked_reference_image, mask_image
+    run_params, file_table_static, file_table_output, masked_reference_image, mask_image,
+    frames_rewritten=False,
 ):
     """
     Second registration pass on frames already in ``centered/``.
 
+    The first pass registers raw frames without radial profile subtraction, since
+    the star position is not yet known. Here the star sits at the frame center, so
+    each frame is radial-profile subtracted about that center before registering.
+
     Estimates residual shifts, writes ``recenter_shift_x`` / ``recenter_shift_y``,
     and overwrites the centered FITS files with the additional correction applied.
+    Reruns whenever step 3 rewrote the centered frames.
     """
-    if not run_params.get("recenter", False):
-        return file_table_output
-
     log.info("2b. Second-pass centering on centered frames")
     redu_dir = run_params["redu_dir"]
     force_rerun = run_params["force_rerun"]
@@ -307,8 +315,9 @@ def s2b_recenter(
         log.warning("2b. Centered FITS files missing; complete step 3 before recentering")
         return file_table_output
 
-    if not force_rerun and _recenter_complete(file_table_output):
+    if not force_rerun and not frames_rewritten and _recenter_complete(file_table_output):
         log.info("=> RECENTERING ALREADY DONE, SKIPPING")
+        _save_recenter_plot(run_params, file_table_static, file_table_output)
         return file_table_output
 
     log.info("=> FINDING RESIDUAL IMAGE CENTERS")
@@ -335,7 +344,33 @@ def s2b_recenter(
         save_centered_images_parallel(recenter_jobs, n_workers=run_params.get("n_workers"))
 
     fr.write_redu_table(fr.prune_process_output_table(file_table_output), output_path)
+    _save_recenter_plot(run_params, file_table_static, file_table_output)
     return file_table_output
+
+
+def _save_recenter_plot(run_params, file_table_static, file_table_output):
+    """Plot the shift difference between centering passes when ``plot_recenter`` is on."""
+    if not _process_plot_enabled(run_params, "plot_recenter"):
+        return
+    maj = np.asarray(file_table_output["pass_majority_config"], dtype=int) == 1
+    pass1 = np.column_stack([
+        np.asarray(file_table_output["shift_y"], dtype=float),
+        np.asarray(file_table_output["shift_x"], dtype=float),
+    ])
+    pass2 = np.column_stack([
+        np.asarray(file_table_output["recenter_shift_y"], dtype=float),
+        np.asarray(file_table_output["recenter_shift_x"], dtype=float),
+    ])
+    rows = maj & np.all(np.isfinite(pass1), axis=1) & np.all(np.isfinite(pass2), axis=1)
+    if not np.any(rows):
+        log.warning("2b. No frames with both centering passes; skipping recenter plot")
+        return
+    fl.plot_recenter_shift_diff(
+        pass1[rows],
+        pass2[rows],
+        file_table_static["DATE_OBS"][rows],
+        plot_path=run_params["redu_dir"],
+    )
 
 
 def s3b_save_first_centered_cube(run_params, file_table_static, file_table_output):
@@ -378,6 +413,11 @@ def s3b_save_first_centered_cube(run_params, file_table_static, file_table_outpu
 def s4_save_statistics(run_params, file_table_static, file_table_output, mask_image):
     """
     Apply process filters to centered frames.
+
+    Metrics: sparkle intensity and Strehl proxy, halo/sparkle contrast, RMS
+    deviation, and optionally max-point radius. Frames must pass the enabled
+    filters (shift, search-edge, intensity, Strehl, halo, rolling RMS) to set
+    ``used_in_reduction = 1``.
 
     With ``force_rerun``, reload images and recompute filter metrics in the table.
     With ``rerun_filtering`` only, reapply pass/fail using stored metrics and
@@ -439,6 +479,20 @@ def s4_save_statistics(run_params, file_table_static, file_table_output, mask_im
     return file_table_output
 
 
+def _halo_radius_px(run_params):
+    """Halo annulus radius in pixels (config override, else ``spark_sep`` lambda/D)."""
+    if run_params.get("halo_radius_px") is not None:
+        return float(run_params["halo_radius_px"])
+    spark_sep = run_params.get("spark_sep")
+    wavelength = run_params.get("wavelength")
+    if spark_sep is None or wavelength is None:
+        raise ValueError(
+            "halo_radius_px unset and cannot derive from spark_sep/wavelength"
+        )
+    lam_d_px = float(wavelength) / 6.5 * RAD_TO_AS / CS_PLATESCALE
+    return float(spark_sep) * lam_d_px
+
+
 def _compute_process_filter_metrics(
     run_params, file_table_static, file_table_output, mask_image, row_idxs
 ):
@@ -447,18 +501,34 @@ def _compute_process_filter_metrics(
     speckle_mask = _mask_as_2d(mask_image)
     n = len(row_idxs)
 
-    peak_idxs = _collect_peak_idxs_chunked(
-        file_table_static, row_idxs, run_params, chunk_size
-    )
-    _, radius = fl.filter_max_point_from_peak_idxs(
-        peak_idxs, sigma_clip=run_params.get("max_point_sigma_clip", 2.0)
-    )
-    file_table_output["max_point_radius"][row_idxs] = radius
+    # Optional legacy diagnostic: brightest-pixel radius in the raw frame.
+    if run_params.get("filter_max_point", False) or run_params.get(
+        "compute_max_point_radius", False
+    ):
+        peak_idxs = _collect_peak_idxs_chunked(
+            file_table_static, row_idxs, run_params, chunk_size
+        )
+        _, radius = fl.filter_max_point_from_peak_idxs(
+            peak_idxs, sigma_clip=run_params.get("max_point_sigma_clip", 2.0)
+        )
+        file_table_output["max_point_radius"][row_idxs] = radius
+    else:
+        radius = np.full(n, np.nan, dtype=float)
 
-    intensities = _collect_speckle_intensities_chunked(
-        file_table_static, row_idxs, run_params, speckle_mask, chunk_size
+    halo_radius = _halo_radius_px(run_params)
+    halo_width = float(run_params.get("halo_width_px", 5.0))
+    intensities, strehl, halo = _collect_sparkle_halo_metrics_chunked(
+        file_table_static,
+        row_idxs,
+        run_params,
+        speckle_mask,
+        halo_radius,
+        halo_width,
+        chunk_size,
     )
     file_table_output["speckle_intensity"][row_idxs] = intensities
+    file_table_output["sparkle_strehl"][row_idxs] = strehl
+    file_table_output["halo_contrast"][row_idxs] = halo
 
     _, rms_dev = _filter_rms_chunked(
         file_table_static,
@@ -466,6 +536,7 @@ def _compute_process_filter_metrics(
         run_params,
         sigma_clip=run_params.get("rms_sigma_clip", 2.0),
         max_value=run_params.get("rms_max"),
+        window=run_params.get("rms_window"),
         n_iter=run_params.get("rms_iterations", 3),
         chunk_size=chunk_size,
     )
@@ -476,46 +547,98 @@ def _compute_process_filter_metrics(
     )
     filter_results["radius"] = radius
     filter_results["intensities"] = intensities
+    filter_results["sparkle_strehl"] = strehl
+    filter_results["halo_contrast"] = halo
     filter_results["rms_dev"] = rms_dev
     return file_table_output, filter_results
 
 
 def _reapply_process_filters(file_table_output, row_idxs, run_params):
     """Apply filter pass/fail from metrics already in the output table."""
+    n = len(row_idxs)
     radius = np.asarray(file_table_output["max_point_radius"][row_idxs], dtype=float)
     intensities = np.asarray(file_table_output["speckle_intensity"][row_idxs], dtype=float)
+    strehl = np.asarray(file_table_output["sparkle_strehl"][row_idxs], dtype=float)
+    halo = np.asarray(file_table_output["halo_contrast"][row_idxs], dtype=float)
     rms_dev = np.asarray(file_table_output["rms_deviation"][row_idxs], dtype=float)
     shifts = _shifts_for_row_idxs(file_table_output, row_idxs)
+    # First-pass shifts alone: the search-window edge check applies to the raw
+    # registration, before the second-pass residual is added.
+    pass1_shifts = np.column_stack([
+        np.asarray(file_table_output["shift_y"][row_idxs], dtype=float),
+        np.asarray(file_table_output["shift_x"][row_idxs], dtype=float),
+    ])
 
-    pass_mp = fl.filter_max_point_from_radii(
-        radius, sigma_clip=run_params.get("max_point_sigma_clip", 2.0)
-    )
+    if run_params.get("filter_max_point", False):
+        pass_mp = fl.filter_max_point_from_radii(
+            radius, sigma_clip=run_params.get("max_point_sigma_clip", 2.0)
+        )
+    else:
+        pass_mp = np.ones(n, dtype=bool)
+
     pass_cs = fl.filter_center_shifts(
         shifts,
         sigma_clip=run_params.get("shift_sigma_clip", 2.0),
         px_max=run_params.get("shift_px_max"),
     )
-    pass_si, _ = fl.filter_speckle_intensity_values(
-        intensities, sigma_clip=run_params.get("speckle_intensity_sigma_clip", 2.0)
+    pass_edge = fl.filter_shift_search_edge(
+        pass1_shifts, run_params.get("shift_search_half_px")
     )
+    if run_params.get("filter_speckle_intensity", True):
+        pass_si, _ = fl.filter_speckle_intensity_values(
+            intensities,
+            sigma_clip=run_params.get("speckle_intensity_sigma_clip", 2.0),
+        )
+    else:
+        pass_si = np.ones(n, dtype=bool)
+
+    if run_params.get("filter_sparkle_strehl", True):
+        pass_strehl = fl.filter_sparkle_strehl_values(
+            strehl, sigma_clip=run_params.get("sparkle_strehl_sigma_clip", 1.5)
+        )
+    else:
+        pass_strehl = np.ones(n, dtype=bool)
+
+    if run_params.get("filter_halo_contrast", True):
+        pass_halo = fl.filter_halo_contrast_values(
+            halo, sigma_clip=run_params.get("halo_contrast_sigma_clip", 1.5)
+        )
+    else:
+        pass_halo = np.ones(n, dtype=bool)
+
     pass_rms = fl.filter_rms_from_deviations(
         rms_dev,
         sigma_clip=run_params.get("rms_sigma_clip", 2.0),
         max_value=run_params.get("rms_max"),
+        window=run_params.get("rms_window"),
     )
 
-    used = pass_mp & pass_cs & pass_si & pass_rms
+    used = (
+        pass_mp
+        & pass_cs
+        & pass_edge
+        & pass_si
+        & pass_strehl
+        & pass_halo
+        & pass_rms
+    )
     file_table_output["used_in_reduction"][row_idxs] = used.astype(int)
 
     return file_table_output, {
         "pass_mp": pass_mp,
         "pass_cs": pass_cs,
+        "pass_edge": pass_edge,
         "pass_si": pass_si,
+        "pass_strehl": pass_strehl,
+        "pass_halo": pass_halo,
         "pass_rms": pass_rms,
         "used": used,
         "radius": radius,
         "shifts": shifts,
+        "pass1_shifts": pass1_shifts,
         "intensities": intensities,
+        "sparkle_strehl": strehl,
+        "halo_contrast": halo,
         "rms_dev": rms_dev,
     }
 
@@ -523,7 +646,9 @@ def _reapply_process_filters(file_table_output, row_idxs, run_params):
 def _save_process_filter_plots(run_params, file_table_static, row_idxs, redu_dir, results):
     """Write step-4 filter diagnostic plots when enabled in config."""
     td_list = file_table_static["DATE_OBS"][row_idxs]
-    if _process_plot_enabled(run_params, "plot_max_point"):
+    if run_params.get("filter_max_point", False) and _process_plot_enabled(
+        run_params, "plot_max_point"
+    ):
         fl.plot_generic_timeseries(
             results["radius"],
             np.where(results["pass_mp"])[0],
@@ -535,7 +660,7 @@ def _save_process_filter_plots(run_params, file_table_static, row_idxs, redu_dir
     if _process_plot_enabled(run_params, "plot_center_shift"):
         fl.plot_shift_filter_timeseries(
             results["shifts"],
-            np.where(results["pass_cs"])[0],
+            np.where(results["pass_cs"] & results["pass_edge"])[0],
             td_list,
             sigma_clip=run_params.get("shift_sigma_clip", 2.0),
             shift_px_max=run_params.get("shift_px_max"),
@@ -544,13 +669,15 @@ def _save_process_filter_plots(run_params, file_table_static, row_idxs, redu_dir
         )
         fl.plot_shift_filter_scatter(
             results["shifts"],
-            np.where(results["pass_cs"])[0],
+            np.where(results["pass_cs"] & results["pass_edge"])[0],
             sigma_clip=run_params.get("shift_sigma_clip", 2.0),
             shift_px_max=run_params.get("shift_px_max"),
             plot_path=redu_dir,
             plt_name="4_shift_filter_scatter.png",
         )
-    if _process_plot_enabled(run_params, "plot_speckle_intensity"):
+    if run_params.get("filter_speckle_intensity", True) and _process_plot_enabled(
+        run_params, "plot_speckle_intensity"
+    ):
         fl.plot_generic_timeseries(
             results["intensities"],
             np.where(results["pass_si"])[0],
@@ -559,11 +686,34 @@ def _save_process_filter_plots(run_params, file_table_static, row_idxs, redu_dir
             plt_title="Speckle intensity filter",
             plt_name="4_speckle_intensity_filter_timeseries.png",
         )
+    if run_params.get("filter_sparkle_strehl", True) and _process_plot_enabled(
+        run_params, "plot_sparkle_strehl"
+    ):
+        fl.plot_generic_timeseries(
+            results["sparkle_strehl"],
+            np.where(results["pass_strehl"])[0],
+            td_list,
+            plot_path=redu_dir,
+            plt_title="Sparkle Strehl filter",
+            plt_name="4_sparkle_strehl_filter_timeseries.png",
+        )
+    if run_params.get("filter_halo_contrast", True) and _process_plot_enabled(
+        run_params, "plot_halo_contrast"
+    ):
+        fl.plot_generic_timeseries(
+            results["halo_contrast"],
+            np.where(results["pass_halo"])[0],
+            td_list,
+            plot_path=redu_dir,
+            plt_title="Halo contrast filter",
+            plt_name="4_halo_contrast_filter_timeseries.png",
+        )
     if _process_plot_enabled(run_params, "plot_rms"):
         rms_cutoff, rms_cutoff_label = fl.rms_cutoff_threshold(
             results["rms_dev"],
             sigma_clip=run_params.get("rms_sigma_clip", 2.0),
             max_value=run_params.get("rms_max"),
+            window=run_params.get("rms_window"),
         )
         fl.plot_generic_timeseries(
             results["rms_dev"],
@@ -728,14 +878,14 @@ def _stack_row_indices(used_idxs, coadd_n):
 
 def center_stack(file_table, idxs, ref_image, mask, grid, params):
     """Load frames for one stack, optionally coadd, and estimate registration shifts."""
-    if params.get("center_from_centered", False):
+    # Radial profile subtraction needs the star position, so it is only applied
+    # to frames already shifted by the first-pass estimate (star at frame center).
+    centered = params.get("center_from_centered", False)
+    if centered:
         data_cube = _load_centered_chunk(file_table, idxs, params)
-        # Centered frames already have the star on the reference center.
-        rps_center = None
     else:
         data_cube = data_cube_fom_idxs(file_table, idxs, params)
-        rps_center = params.get("rps_center")
-    rps_kwargs = dict(rps_center=rps_center, rps_stat=params.get("rps_stat", "median"))
+    rps_kwargs = dict(subtract_rps=centered, rps_stat=params.get("rps_stat", "median"))
     coadd_n = max(1, int(params.get("center_coadd_n", 1)))
     if coadd_n > 1 and len(idxs) > 1:
         coadded = np.mean(data_cube, axis=0, keepdims=True)
@@ -963,23 +1113,39 @@ def _load_centered_chunk(
     return fr.load_fits_stack(paths, desc=desc, show_progress=show_progress)
 
 
-def _collect_speckle_intensities_chunked(
-    file_table_static, row_idxs, run_params, speckle_mask, chunk_size
+def _collect_sparkle_halo_metrics_chunked(
+    file_table_static,
+    row_idxs,
+    run_params,
+    speckle_mask,
+    halo_radius_px,
+    halo_width_px,
+    chunk_size,
 ):
-    """Load centered frames in chunks and return masked speckle sums."""
+    """
+    Load centered frames in chunks and return sparkle sum, Strehl proxy, and
+    halo/sparkle contrast.
+    """
     n = len(row_idxs)
     intensities = np.full(n, np.nan, dtype=float)
-    for start, end in _iter_frame_chunks(n, chunk_size, "Loading centered frames (speckle)"):
+    strehl = np.full(n, np.nan, dtype=float)
+    halo = np.full(n, np.nan, dtype=float)
+    for start, end in _iter_frame_chunks(n, chunk_size, "Loading centered frames (sparkle)"):
         chunk_rows = row_idxs[start:end]
         centered_cube = _load_centered_chunk(
             file_table_static,
             chunk_rows,
             run_params,
-            desc="Loading centered frames (speckle)",
+            desc="Loading centered frames (sparkle)",
             show_progress=False,
         )
-        intensities[start:end] = np.sum(centered_cube * speckle_mask, axis=(1, 2))
-    return intensities
+        intens, strh = fl.sparkle_metrics_from_frames(centered_cube, speckle_mask)
+        intensities[start:end] = intens
+        strehl[start:end] = strh
+        halo[start:end] = fl.halo_contrast_from_frames(
+            centered_cube, intens, halo_radius_px, halo_width_px
+        )
+    return intensities, strehl, halo
 
 
 def _filter_rms_chunked(
@@ -991,6 +1157,7 @@ def _filter_rms_chunked(
     max_value,
     n_iter,
     chunk_size,
+    window=None,
 ):
     """
     Iterative RMS filter loading centered frames in chunks (same logic as
@@ -1036,11 +1203,11 @@ def _filter_rms_chunked(
                 rms_dev[start + k] = float(np.std(frame - good_frame))
 
         keep = fl.rms_pass_mask(
-            rms_dev, sigma_clip=sigma_clip, max_value=max_value
+            rms_dev, sigma_clip=sigma_clip, max_value=max_value, window=window
         )
 
-    cutoff_desc = (
-        f"max_value={max_value}" if max_value is not None else f"sigma_clip={sigma_clip}"
+    cutoff_desc = fl._rms_cutoff_desc(
+        sigma_clip=sigma_clip, max_value=max_value, window=window
     )
     log.info(
         "filter_rms: %s n_iter=%s kept %s/%s frames",
@@ -1074,7 +1241,10 @@ def _process_filter_row_idxs(file_table_static, file_table_output, run_params):
 
 def _process_filter_metrics_complete(file_table_output, row_idxs):
     """True when stored filter metrics exist for every filterable row."""
-    for col in ("max_point_radius", "speckle_intensity", "rms_deviation"):
+    required = ("speckle_intensity", "sparkle_strehl", "halo_contrast", "rms_deviation")
+    for col in required:
+        if col not in file_table_output.colnames:
+            return False
         vals = np.asarray(file_table_output[col][row_idxs], dtype=float)
         if not np.all(np.isfinite(vals)):
             return False
@@ -1209,22 +1379,20 @@ def build_process_run_params(
     p.setdefault("max_files", -1)
     p.setdefault("plot", False)
     p.setdefault("plot_reference", p["plot"])
+    p.setdefault("plot_recenter", p["plot"])
     p.setdefault("plot_max_point", p["plot"])
     p.setdefault("plot_center_shift", p["plot"])
     p.setdefault("plot_speckle_intensity", p["plot"])
+    p.setdefault("plot_sparkle_strehl", p["plot"])
+    p.setdefault("plot_halo_contrast", p["plot"])
     p.setdefault("plot_rms", p["plot"])
     p.setdefault("force_rerun", False)
     p.setdefault("rerun_filtering", False)
     p.setdefault("n_workers", os.cpu_count() or 1)
     p.setdefault("chunk_size", 100)
     p.setdefault("center_coadd_n", 1)
-    p.setdefault("recenter", False)
-    # Radial profile subtraction (reference + sats). rps_center is the coarse (y, x)
-    # star pixel in the raw sats; None uses the frame center.
+    # Radial profile subtraction (reference, and sats in the second centering pass).
     p.setdefault("rps_stat", "median")
-    p.setdefault("rps_center", None)
-    if p["rps_center"] is not None:
-        p["rps_center"] = tuple(float(v) for v in p["rps_center"])
     # Optional quick-look product: save first N centered frames as a cube in step 3b.
     # Set to an int > 0 to enable.
     p.setdefault("save_centered_cube_first_n", None)
@@ -1232,12 +1400,27 @@ def build_process_run_params(
     # Set to an int > 0 to enable.
     p.setdefault("save_filtered_centered_cube_first_n", None)
     p.setdefault("masterdark_dir", p["redu_path"])
+    # Step-4 filters. Max-point is off by default: it rejects frames whose peak
+    # is a sparkle (~spark_sep) even when AO quality is fine.
+    p.setdefault("filter_max_point", False)
+    p.setdefault("compute_max_point_radius", False)
     p.setdefault("max_point_sigma_clip", 2.0)
     p.setdefault("shift_sigma_clip", 2.0)
     p.setdefault("shift_px_max", None)
+    # Reject first-pass shifts at the FFT/MFT search edge (~0.05"/platescale).
+    p.setdefault("shift_search_half_px", 8.5)
+    p.setdefault("filter_speckle_intensity", True)
     p.setdefault("speckle_intensity_sigma_clip", 2.0)
+    p.setdefault("filter_sparkle_strehl", True)
+    p.setdefault("sparkle_strehl_sigma_clip", 1.5)
+    p.setdefault("filter_halo_contrast", True)
+    p.setdefault("halo_radius_px", None)  # default: spark_sep in pixels
+    p.setdefault("halo_width_px", 5.0)
+    p.setdefault("halo_contrast_sigma_clip", 1.5)
+    # Rolling RMS (VIP-style) by default; rms_max remains an optional hard ceiling.
     p.setdefault("rms_sigma_clip", 2.0)
     p.setdefault("rms_max", None)
+    p.setdefault("rms_window", 500)
     p.setdefault("rms_iterations", 3)
     p["wavelength"] = fr.resolve_wavelength_for_camera(p, camera)
     if config_source_path is not None:

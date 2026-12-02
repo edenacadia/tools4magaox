@@ -215,22 +215,88 @@ def filter_speckle_intensity_values(intensities, sigma_clip=2.0):
     return pass_mask, intensities
 
 
-def rms_pass_mask(rms_deviations, *, sigma_clip=2.0, max_value=None):
-    """Return boolean mask for RMS deviation cutoff (sigma clip or absolute max)."""
-    if max_value is not None:
-        return rms_deviations <= max_value
-    ref = np.median(rms_deviations)
-    spread = np.std(rms_deviations)
-    return rms_deviations <= ref + sigma_clip * spread
+def _rolling_local_stats(values, window):
+    """
+    Per-sample median and robust spread (1.4826 * MAD) over a centered window.
+
+    ``window`` is the number of samples; edges use a truncated window.
+    """
+    values = np.asarray(values, dtype=float)
+    n = values.size
+    med = np.full(n, np.nan, dtype=float)
+    spread = np.full(n, np.nan, dtype=float)
+    if n == 0:
+        return med, spread
+    half = max(0, int(window) // 2)
+    for i in range(n):
+        lo = max(0, i - half)
+        hi = min(n, i + half + 1)
+        chunk = values[lo:hi]
+        chunk = chunk[np.isfinite(chunk)]
+        if chunk.size == 0:
+            continue
+        m = float(np.median(chunk))
+        med[i] = m
+        mad = float(np.median(np.abs(chunk - m)))
+        spread[i] = 1.4826 * mad if mad > 0 else float(np.std(chunk))
+    return med, spread
 
 
-def rms_cutoff_threshold(rms_deviations, *, sigma_clip=2.0, max_value=None):
-    """Upper RMS cutoff used by :func:`rms_pass_mask`, for plotting."""
+def rms_pass_mask(
+    rms_deviations, *, sigma_clip=2.0, max_value=None, window=None
+):
+    """
+    Return boolean mask for RMS deviation cutoff.
+
+    Precedence:
+    - If ``window`` is a positive int, keep frames with
+      ``rms <= local_median + sigma_clip * local_MAD`` (rolling, VIP-style).
+    - If ``max_value`` is set, also require ``rms <= max_value`` (hard ceiling).
+    - If neither window nor max_value is set, use a global median + sigma_clip*std.
+    """
     rms_deviations = np.asarray(rms_deviations, dtype=float)
+    n = rms_deviations.size
+    if n == 0:
+        return np.array([], dtype=bool)
+
+    if window is not None and int(window) > 1:
+        med, spread = _rolling_local_stats(rms_deviations, int(window))
+        pass_mask = rms_deviations <= med + float(sigma_clip) * spread
+    elif max_value is not None:
+        pass_mask = rms_deviations <= max_value
+    else:
+        ref = np.median(rms_deviations[np.isfinite(rms_deviations)])
+        spread = np.std(rms_deviations[np.isfinite(rms_deviations)])
+        pass_mask = rms_deviations <= ref + sigma_clip * spread
+
+    if max_value is not None and window is not None and int(window) > 1:
+        pass_mask = pass_mask & (rms_deviations <= max_value)
+    return pass_mask
+
+
+def rms_cutoff_threshold(
+    rms_deviations, *, sigma_clip=2.0, max_value=None, window=None
+):
+    """
+    Plotting helper for the RMS cutoff.
+
+    With a rolling window, returns the time-varying local cutoff array and a
+    label. Otherwise returns a scalar threshold.
+    """
+    rms_deviations = np.asarray(rms_deviations, dtype=float)
+    if window is not None and int(window) > 1:
+        med, spread = _rolling_local_stats(rms_deviations, int(window))
+        cutoff = med + float(sigma_clip) * spread
+        label = f"rolling median+{sigma_clip}σ (window={int(window)})"
+        if max_value is not None:
+            cutoff = np.minimum(cutoff, float(max_value))
+            label = f"{label}, max={max_value}"
+        return cutoff, label
     if max_value is not None:
         return float(max_value), f"max={max_value}"
-    ref = float(np.median(rms_deviations))
-    spread = float(np.std(rms_deviations))
+    finite = rms_deviations[np.isfinite(rms_deviations)]
+    ref = float(np.median(finite)) if finite.size else np.nan
+    spread = float(np.std(finite)) if finite.size else np.nan
     threshold = ref + sigma_clip * spread
     return threshold, f"median+{sigma_clip}σ={threshold:.4g}"
 
@@ -284,12 +350,14 @@ def _plot_radial_shift_cutoff(ax, shifts, px_max):
     ax.autoscale_view()
 
 
-def filter_rms(data_cube, sigma_clip=2.0, n_iter=3, max_value=None):
+def filter_rms(
+    data_cube, sigma_clip=2.0, n_iter=3, max_value=None, window=None
+):
     """
     Iteratively reject frames with high RMS residual vs the mean of survivors.
 
-    When ``max_value`` is set, keep frames with RMS deviation at or below that
-    absolute cutoff. Otherwise use ``sigma_clip`` relative to the median spread.
+    Cutoff logic matches :func:`rms_pass_mask` (rolling window, absolute max,
+    or global sigma clip).
     """
     data_cube = np.asarray(data_cube)
     n = data_cube.shape[0]
@@ -305,10 +373,13 @@ def filter_rms(data_cube, sigma_clip=2.0, n_iter=3, max_value=None):
             [float(np.std(frame - good_frame)) for frame in data_cube], dtype=float
         )
         idx = rms_pass_mask(
-            rms_deviations, sigma_clip=sigma_clip, max_value=max_value
+            rms_deviations,
+            sigma_clip=sigma_clip,
+            max_value=max_value,
+            window=window,
         )
-    cutoff_desc = (
-        f"max_value={max_value}" if max_value is not None else f"sigma_clip={sigma_clip}"
+    cutoff_desc = _rms_cutoff_desc(
+        sigma_clip=sigma_clip, max_value=max_value, window=window
     )
     log.info(
         "filter_rms: %s n_iter=%s kept %s/%s frames",
@@ -320,21 +391,170 @@ def filter_rms(data_cube, sigma_clip=2.0, n_iter=3, max_value=None):
     return idx, rms_deviations
 
 
-def filter_rms_from_deviations(rms_deviations, sigma_clip=2.0, max_value=None):
+def filter_rms_from_deviations(
+    rms_deviations, sigma_clip=2.0, max_value=None, window=None
+):
     """Reapply RMS filter from stored per-frame deviations (no image reload)."""
     rms_deviations = np.asarray(rms_deviations, dtype=float)
     n = rms_deviations.size
     if n == 0:
         return np.array([], dtype=bool)
     pass_mask = rms_pass_mask(
-        rms_deviations, sigma_clip=sigma_clip, max_value=max_value
+        rms_deviations,
+        sigma_clip=sigma_clip,
+        max_value=max_value,
+        window=window,
     )
-    cutoff_desc = (
-        f"max_value={max_value}" if max_value is not None else f"sigma_clip={sigma_clip}"
+    cutoff_desc = _rms_cutoff_desc(
+        sigma_clip=sigma_clip, max_value=max_value, window=window
     )
     log.info(
         "filter_rms: %s kept %s/%s frames (from stored deviations)",
         cutoff_desc,
+        int(np.sum(pass_mask)),
+        n,
+    )
+    return pass_mask
+
+
+def _rms_cutoff_desc(*, sigma_clip, max_value, window):
+    parts = []
+    if window is not None and int(window) > 1:
+        parts.append(f"window={int(window)}, sigma_clip={sigma_clip}")
+    elif max_value is None:
+        parts.append(f"sigma_clip={sigma_clip}")
+    if max_value is not None:
+        parts.append(f"max_value={max_value}")
+    return ", ".join(parts) if parts else f"sigma_clip={sigma_clip}"
+
+
+def sparkle_metrics_from_frames(frames, speckle_mask):
+    """
+    Per-frame sparkle sum and Strehl proxy from a centered cube.
+
+    Strehl proxy is ``peak(masked) / sum(masked)``: higher when the satellite
+    spots are sharper. Returns ``(intensities, strehl)`` each shape ``(N,)``.
+    """
+    frames = np.asarray(frames, dtype=float)
+    if hasattr(speckle_mask, "shaped"):
+        mask = np.asarray(speckle_mask.shaped, dtype=float)
+    else:
+        mask = np.asarray(speckle_mask, dtype=float)
+    if frames.ndim == 2:
+        frames = frames[None, ...]
+    masked = frames * mask
+    intensities = np.sum(masked, axis=(1, 2))
+    peaks = np.max(masked, axis=(1, 2))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        strehl = np.where(intensities > 0, peaks / intensities, np.nan)
+    return intensities.astype(float), strehl.astype(float)
+
+
+def halo_contrast_from_frames(frames, sparkle_intensities, radius_px, width_px):
+    """
+    Per-frame raw-contrast proxy: halo annulus sum / sparkle sum.
+
+    The annulus is centered on the frame center with mean radius ``radius_px``
+    and radial width ``width_px``. Lower values mean less halo relative to the
+    satellite-spot flux. Returns an array of shape ``(N,)``.
+    """
+    frames = np.asarray(frames, dtype=float)
+    if frames.ndim == 2:
+        frames = frames[None, ...]
+    n, ny, nx = frames.shape
+    cy, cx = (ny - 1) / 2.0, (nx - 1) / 2.0
+    yy, xx = np.indices((ny, nx))
+    r = np.hypot(yy - cy, xx - cx)
+    half = max(0.5, float(width_px) / 2.0)
+    annulus = (r >= float(radius_px) - half) & (r <= float(radius_px) + half)
+    halo = np.sum(frames[:, annulus], axis=1)
+    sparkle = np.asarray(sparkle_intensities, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        contrast = np.where(sparkle > 0, halo / sparkle, np.nan)
+    return contrast.astype(float)
+
+
+def filter_sparkle_strehl_values(strehl, sigma_clip=1.5):
+    """
+    Keep frames whose sparkle Strehl proxy is not low outliers.
+
+    One-sided: reject only below ``median - sigma_clip * (1.4826*MAD)``.
+    """
+    strehl = np.asarray(strehl, dtype=float)
+    n = strehl.size
+    if n == 0:
+        return np.array([], dtype=bool)
+    finite = np.isfinite(strehl)
+    pass_mask = np.zeros(n, dtype=bool)
+    if not np.any(finite):
+        return pass_mask
+    med = float(np.median(strehl[finite]))
+    mad = float(np.median(np.abs(strehl[finite] - med)))
+    spread = 1.4826 * mad if mad > 0 else float(np.std(strehl[finite]))
+    lo = med - float(sigma_clip) * spread
+    pass_mask[finite] = strehl[finite] >= lo
+    log.info(
+        "filter_sparkle_strehl: sigma_clip=%s floor=%.4g kept %s/%s frames",
+        sigma_clip,
+        lo,
+        int(np.sum(pass_mask)),
+        n,
+    )
+    return pass_mask
+
+
+def filter_halo_contrast_values(contrast, sigma_clip=1.5):
+    """
+    Keep frames whose halo/sparkle contrast is not high outliers.
+
+    One-sided: reject only above ``median + sigma_clip * (1.4826*MAD)``.
+    """
+    contrast = np.asarray(contrast, dtype=float)
+    n = contrast.size
+    if n == 0:
+        return np.array([], dtype=bool)
+    finite = np.isfinite(contrast)
+    pass_mask = np.zeros(n, dtype=bool)
+    if not np.any(finite):
+        return pass_mask
+    med = float(np.median(contrast[finite]))
+    mad = float(np.median(np.abs(contrast[finite] - med)))
+    spread = 1.4826 * mad if mad > 0 else float(np.std(contrast[finite]))
+    hi = med + float(sigma_clip) * spread
+    pass_mask[finite] = contrast[finite] <= hi
+    log.info(
+        "filter_halo_contrast: sigma_clip=%s ceiling=%.4g kept %s/%s frames",
+        sigma_clip,
+        hi,
+        int(np.sum(pass_mask)),
+        n,
+    )
+    return pass_mask
+
+
+def filter_shift_search_edge(shifts, half_px):
+    """
+    Reject frames whose first-pass |shift_y| or |shift_x| sits at the search edge.
+
+    ``shifts`` are ``(N, 2)`` as ``[y, x]``. Frames with any component whose
+    absolute value is ``>= half_px`` fail (the FFT/MFT search saturates there).
+    """
+    shifts = np.asarray(shifts, dtype=float)
+    n = shifts.shape[0] if shifts.ndim == 2 else 0
+    if n == 0:
+        return np.array([], dtype=bool)
+    if half_px is None:
+        return np.ones(n, dtype=bool)
+    half = float(half_px)
+    pass_mask = (
+        np.isfinite(shifts[:, 0])
+        & np.isfinite(shifts[:, 1])
+        & (np.abs(shifts[:, 0]) < half)
+        & (np.abs(shifts[:, 1]) < half)
+    )
+    log.info(
+        "filter_shift_search_edge: half_px=%s kept %s/%s frames",
+        half,
         int(np.sum(pass_mask)),
         n,
     )
@@ -350,6 +570,7 @@ def plot_generic_timeseries(
     plt_title="timeseries",
     plt_name="generic_filter_timeseries.png",
     cutoff_high=None,
+    cutoff_low=None,
     cutoff_label=None,
 ):
     obs_name =  plot_path.split("/")[-2] + " " + plot_path.split("/")[-3]
@@ -362,12 +583,21 @@ def plot_generic_timeseries(
     plt.ylabel("Value")
     plt.plot(t, values, "o", label="discarded frames", alpha=0.1, color="gray", markersize=4)
     plt.plot(t[g], values[g], "o",label="good frames", alpha=0.5, markersize=4)
-    if cutoff_high is not None:
-        plt.axhline(
-            cutoff_high,
-            color="r",
-            label=cutoff_label or f"cutoff={cutoff_high:.4g}",
-        )
+    labeled = False
+    for cutoff, ls in ((cutoff_high, "-"), (cutoff_low, "--")):
+        if cutoff is None:
+            continue
+        cutoff_arr = np.asarray(cutoff, dtype=float)
+        label = None if labeled else (cutoff_label or "cutoff")
+        if cutoff_arr.ndim == 0 or cutoff_arr.size == 1:
+            plt.axhline(float(np.ravel(cutoff_arr)[0]), color="r", ls=ls, label=label)
+        elif cutoff_arr.size == len(t):
+            plt.plot(t, cutoff_arr, color="r", ls=ls, lw=1, label=label)
+        else:
+            raise ValueError(
+                f"cutoff length {cutoff_arr.size} must be 1 or match timeseries ({len(t)})"
+            )
+        labeled = True
     plt.legend()
     # save
     timeseries_file = os.path.join(plot_path, plt_name) if plot_path else plt_name
@@ -529,6 +759,71 @@ def plot_shift_filter_scatter(
     plt.savefig(scatter_file)
     plt.close()
     log.info("Saved shift filter scatter plot to %s", scatter_file)
+    return
+
+def plot_recenter_shift_diff(
+    pass1_shifts,
+    pass2_shifts,
+    timeseries_list,
+    plot_path="",
+    plt_name="2b_recenter_shift_diff.png",
+):
+    """
+    Change in the measured center between the first and second centering passes
+    (process steps 2 and 2b). Both shift arrays are ``(N, 2)`` as ``[y, x]``;
+    the second-pass shifts are residuals measured on first-pass centered frames.
+    """
+    obs_name = plot_path.split("/")[-2] + " " + plot_path.split("/")[-3]
+    pass1_shifts = np.asarray(pass1_shifts, dtype=float)
+    diff = np.asarray(pass2_shifts, dtype=float)
+    t = _coerce_times_to_datetime64(timeseries_list)
+    if not (len(t) == len(diff) == len(pass1_shifts)):
+        raise ValueError(
+            f"timeseries_list ({len(t)}), pass1_shifts ({len(pass1_shifts)}) and "
+            f"pass2_shifts ({len(diff)}) must have the same length"
+        )
+    med = np.median(diff, axis=0)
+    std = np.std(diff, axis=0)
+    radial = np.hypot(diff[:, 0], diff[:, 1])
+
+    fig, axes = plt.subplots(1, 3, figsize=(16, 5))
+    ax = axes[0]
+    ax.plot(t, diff[:, 0], "o", alpha=0.5, markersize=4,
+            label=f"dy: median {med[0]:.3f}, std {std[0]:.3f}")
+    ax.plot(t, diff[:, 1], "o", alpha=0.5, markersize=4,
+            label=f"dx: median {med[1]:.3f}, std {std[1]:.3f}")
+    ax.axhline(0, color="k", lw=0.8)
+    ax.set_xlabel("Time")
+    ax.set_ylabel("Pass 2 - pass 1 shift [px]")
+    ax.set_title("Shift difference timeseries")
+    ax.legend()
+
+    ax = axes[1]
+    ax.scatter(diff[:, 1], diff[:, 0], alpha=0.3, s=10)
+    ax.axhline(0, color="k", lw=0.8)
+    ax.axvline(0, color="k", lw=0.8)
+    ax.plot(med[1], med[0], "r+", markersize=12, label="median")
+    ax.set_xlabel("dx [px]")
+    ax.set_ylabel("dy [px]")
+    ax.set_aspect("equal", adjustable="datalim")
+    ax.set_title(f"Shift difference, median |d| {np.median(radial):.3f} px")
+    ax.legend()
+
+    ax = axes[2]
+    ax.scatter(pass1_shifts[:, 0], diff[:, 0], alpha=0.3, s=10, label="y")
+    ax.scatter(pass1_shifts[:, 1], diff[:, 1], alpha=0.3, s=10, label="x")
+    ax.axhline(0, color="k", lw=0.8)
+    ax.set_xlabel("Pass 1 shift [px]")
+    ax.set_ylabel("Pass 2 - pass 1 shift [px]")
+    ax.set_title("Shift difference vs pass 1 shift")
+    ax.legend()
+
+    fig.suptitle(f"Centering pass 1 vs pass 2\n{obs_name}")
+    fig.tight_layout()
+    out = os.path.join(plot_path, plt_name) if plot_path else plt_name
+    fig.savefig(out)
+    plt.close(fig)
+    log.info("Saved recenter shift difference plot to %s", out)
     return
 
 def plot_reference_and_mask(
